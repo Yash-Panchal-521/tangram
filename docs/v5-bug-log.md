@@ -18,6 +18,7 @@ Fixed items name the commit. Open items are decisions, not oversights.
 | 6 | Workspace home | Row actions were swallowed by the row's stretched click target. Caught before shipping with `elementFromPoint` rather than by eye, because a swallowed button looks exactly like a working one. | `da0928c` |
 | 7 | Workspace home | The create-board form kept the old boxed style and appeared above the list rather than in the row the "+" occupied. | `da0928c` |
 | 8 | Members / home | Both pages stated their own name twice — once in the top bar, once in the page title. | `5dfed79` |
+| 9 | Board — reconnecting | After a dropped connection the header said "Synced" over a board that had applied none of what it missed. The log stored payloads in PascalCase and the client reads camelCase, so every replayed change matched nothing. The resync test counted operations and never opened one. Found while recording a walkthrough, by closing the socket for real. | `8e34c0e` |
 
 ## Resolved after review
 
