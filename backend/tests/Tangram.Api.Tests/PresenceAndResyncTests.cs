@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.EntityFrameworkCore;
@@ -201,5 +202,111 @@ public class PresenceAndResyncTests(TangramWebApplicationFactory factory)
         var snapshot = await connection.InvokeAsync<ResyncResult>("Resync", board.Id, 0L);
         Assert.True(snapshot.NeedsSnapshot);
         Assert.Empty(snapshot.Operations);
+    }
+
+    // The test above counts what is replayed. It never looked inside, and the
+    // payloads were unreadable: they were stored in PascalCase while the live
+    // broadcast is camelCase, so a reconnecting board received every change it
+    // had missed, matched none of them to a card, and announced itself synced
+    // with the old cards still on it. The client has one reducer for both paths,
+    // so the only useful assertion is that both paths hand it the same JSON.
+    [Fact]
+    public async Task Resync_replays_exactly_what_was_broadcast()
+    {
+        const string uid = "resync-shape-uid";
+        var client = factory.CreateClientAs(uid);
+        var workspace = await (await client.PostAsJsonAsync("/workspaces", new CreateWorkspaceRequest("Resync Shape")))
+            .Content.ReadFromJsonAsync<WorkspaceResponse>();
+        var board = await (await client.PostAsJsonAsync($"/workspaces/{workspace!.Id}/boards", new CreateBoardRequest("Resync Shape")))
+            .Content.ReadFromJsonAsync<BoardResponse>();
+        var todo = await (await client.PostAsJsonAsync($"/boards/{board!.Id}/columns", new CreateColumnRequest("To Do")))
+            .Content.ReadFromJsonAsync<ColumnResponse>();
+
+        // Read as raw JSON. Deserializing into OperationBroadcast would hide the
+        // very difference this is here to catch: .NET matches names either way.
+        var live = new List<JsonElement>();
+        await using var watching = BuildConnection(uid);
+        watching.On<JsonElement>("operation", op => { lock (live) { live.Add(op.Clone()); } });
+        await watching.StartAsync();
+        await watching.InvokeAsync<List<PresenceUser>>("JoinBoard", board.Id);
+
+        // One of each shape a payload can take: a column, a label, a card with
+        // its labels, a comment, and the bare ids a delete carries.
+        var done = await (await client.PostAsJsonAsync($"/boards/{board.Id}/columns", new CreateColumnRequest("Done")))
+            .Content.ReadFromJsonAsync<ColumnResponse>();
+        var label = await (await client.PostAsJsonAsync($"/boards/{board.Id}/labels", new CreateLabelRequest("Menu", "green")))
+            .Content.ReadFromJsonAsync<LabelResponse>();
+        var card = await (await client.PostAsJsonAsync(
+                $"/boards/{board.Id}/columns/{todo!.Id}/cards",
+                new CreateCardRequest("First", "Notes", DueAt: DateTimeOffset.UtcNow.AddDays(2), LabelIds: [label!.Id])))
+            .Content.ReadFromJsonAsync<CardResponse>();
+        (await client.PostAsJsonAsync($"/boards/{board.Id}/cards/{card!.Id}/move", new MoveCardRequest(done!.Id, null)))
+            .EnsureSuccessStatusCode();
+        (await client.PostAsJsonAsync($"/boards/{board.Id}/cards/{card.Id}/comments", new CreateCommentRequest("Looks good")))
+            .EnsureSuccessStatusCode();
+        (await client.DeleteAsync($"/boards/{board.Id}/cards/{card.Id}")).EnsureSuccessStatusCode();
+
+        // Board was at seq 1 (column.create) when the connection joined.
+        var replay = (await watching.InvokeAsync<JsonElement>("Resync", board.Id, 1L)).GetProperty("operations").EnumerateArray().ToList();
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (live)
+            {
+                if (live.Count >= replay.Count) break;
+            }
+            await Task.Delay(50);
+        }
+
+        Assert.Equal(6, replay.Count);
+        lock (live)
+        {
+            Assert.Equal(replay.Count, live.Count);
+            foreach (var (sent, replayed) in live.OrderBy(op => op.GetProperty("seq").GetInt64()).Zip(replay))
+            {
+                Assert.True(
+                    JsonElement.DeepEquals(sent, replayed),
+                    $"Broadcast and replay differ.\nBroadcast: {sent}\nReplayed:  {replayed}");
+            }
+        }
+    }
+
+    // The log still holds rows from before that was fixed, and nothing rewrites
+    // them. Replaying one would bring the silent miss straight back.
+    [Fact]
+    public async Task Resync_asks_for_a_fresh_board_when_the_gap_holds_a_payload_in_the_old_shape()
+    {
+        const string uid = "resync-old-shape-uid";
+        var client = factory.CreateClientAs(uid);
+        var workspace = await (await client.PostAsJsonAsync("/workspaces", new CreateWorkspaceRequest("Old Shape")))
+            .Content.ReadFromJsonAsync<WorkspaceResponse>();
+        var board = await (await client.PostAsJsonAsync($"/workspaces/{workspace!.Id}/boards", new CreateBoardRequest("Old Shape")))
+            .Content.ReadFromJsonAsync<BoardResponse>();
+        foreach (var name in new[] { "To Do", "Doing", "Done" })
+        {
+            (await client.PostAsJsonAsync($"/boards/{board!.Id}/columns", new CreateColumnRequest(name))).EnsureSuccessStatusCode();
+        }
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var second = await db.Operations.IgnoreQueryFilters().SingleAsync(o => o.BoardId == board!.Id && o.Seq == 2);
+            second.Payload = JsonSerializer.Serialize(new ColumnDeletedPayload(Guid.NewGuid()));
+            await db.SaveChangesAsync();
+        }
+
+        await using var connection = BuildConnection(uid);
+        await connection.StartAsync();
+        await connection.InvokeAsync<List<PresenceUser>>("JoinBoard", board!.Id);
+
+        var acrossTheOldRow = await connection.InvokeAsync<ResyncResult>("Resync", board.Id, 1L);
+        Assert.True(acrossTheOldRow.NeedsSnapshot);
+        Assert.Empty(acrossTheOldRow.Operations);
+
+        // Past it, the cheap path is still the one taken.
+        var afterTheOldRow = await connection.InvokeAsync<ResyncResult>("Resync", board.Id, 2L);
+        Assert.False(afterTheOldRow.NeedsSnapshot);
+        Assert.Single(afterTheOldRow.Operations);
     }
 }

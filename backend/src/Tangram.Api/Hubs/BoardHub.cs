@@ -93,8 +93,21 @@ public class BoardHub(AppDbContext db, ICurrentUserLoader loader, IPresenceTrack
             .Select(o => new { o.Seq, o.OpType, o.Payload })
             .ToListAsync(Context.ConnectionAborted);
 
-        var operations = rows
-            .Select(o => new OperationBroadcast(o.Seq, o.OpType, JsonDocument.Parse(o.Payload).RootElement))
+        var replay = rows
+            .Select(o => (o.Seq, o.OpType, Payload: JsonDocument.Parse(o.Payload).RootElement))
+            .ToList();
+
+        // Rows written before payloads were stored in the broadcast's own shape
+        // say "Id" where the client reads "id". Every payload carries one, so its
+        // absence marks a row the client would silently ignore. A fresh board is
+        // right for those, and cheaper than a migration rewriting the whole log.
+        if (replay.Any(o => !o.Payload.TryGetProperty("id", out _)))
+        {
+            return new ResyncResult(true, []);
+        }
+
+        var operations = replay
+            .Select(o => new OperationBroadcast(o.Seq, o.OpType, o.Payload))
             .ToList();
 
         return new ResyncResult(false, operations);

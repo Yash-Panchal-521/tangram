@@ -165,7 +165,7 @@ Development, Swagger UI is at `/swagger` and the OpenAPI document at
 
 ### Running backend tests
 
-168 integration tests spin the API up in-memory (`WebApplicationFactory`) against the
+170 integration tests spin the API up in-memory (`WebApplicationFactory`) against the
 `tangram_test` database, with Firebase JWT validation swapped for a header-driven
 test handler.
 

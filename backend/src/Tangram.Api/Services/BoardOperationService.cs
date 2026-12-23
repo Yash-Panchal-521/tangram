@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Tangram.Api.Data;
 using Tangram.Api.Diagnostics;
 using Tangram.Api.Dtos;
@@ -57,7 +58,8 @@ public class BoardOperationService(
     IHubContext<BoardHub> hubContext,
     ICurrentUserService currentUser,
     IMembershipService memberships,
-    RequestMetrics metrics) : IBoardOperationService
+    RequestMetrics metrics,
+    IOptions<JsonHubProtocolOptions> hubJson) : IBoardOperationService
 {
     public async Task<ColumnResponse> CreateColumnAsync(Guid boardId, string name, CancellationToken ct)
     {
@@ -487,18 +489,6 @@ public class BoardOperationService(
 
     private static BoardOperationConflictException Conflict(string message) => new(message);
 
-    private static T Deserialize<T>(string json) =>
-        JsonSerializer.Deserialize<T>(json, JsonOptions)
-        ?? throw new InvalidOperationException($"Stored payload could not be read as {typeof(T).Name}.");
-
-    // Operations were serialized with the default (PascalCase) options, but the
-    // API's own JSON pipeline is camelCase. Reading them back needs to accept
-    // either, or every payload written before this became unreadable.
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
-
     private async Task<Column> LoadColumnOnBoardAsync(Guid boardId, Guid columnId, CancellationToken ct)
     {
         var column = await db.Columns.FirstOrDefaultAsync(c => c.Id == columnId, ct);
@@ -855,7 +845,12 @@ public class BoardOperationService(
                 BoardId = boardId,
                 Seq = newSeq,
                 OpType = op.OpType,
-                Payload = JsonSerializer.Serialize(op.Payload),
+                // Resync hands this column straight back to the client, which
+                // reads it with the same reducer as the live broadcast. So it is
+                // written with the hub's own options rather than the defaults:
+                // PascalCase here meant a reconnecting board replayed everything
+                // it had missed, recognised none of it, and said it was synced.
+                Payload = JsonSerializer.Serialize(op.Payload, hubJson.Value.PayloadSerializerOptions),
                 ActorId = currentUser.UserId,
                 CreatedAt = DateTimeOffset.UtcNow
             });
